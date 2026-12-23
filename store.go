@@ -1,11 +1,15 @@
 // Package authz is a small authorization layer for Go web applications.
 //
-// It provides a role store keyed on (issuer, subject, module, role) and a
+// It provides a role store keyed on (user id, module, role) and a
 // resolver that maps an authenticated identity into the roles granted to
 // it. authz is deliberately decoupled from authentication: roles are never
 // read from JWT claims, and the package has no knowledge of HTTP. The host
 // validates each request and constructs an [Identity]; authz answers what
 // that identity may do.
+//
+// A user is named by [account.UserID], the host's own id. The issuer and
+// subject of a login belong in the host's users table: they change when a login
+// provider moves, and a grant keyed on them would stop matching its holder.
 //
 // See DESIGN.md at the repository root for the full rationale.
 package authz
@@ -15,6 +19,8 @@ import (
 	"database/sql"
 	"fmt"
 	"time"
+
+	"github.com/infodancer/web/account"
 )
 
 // holdersLimit caps the number of rows [Store.Holders] returns. It is a
@@ -30,8 +36,7 @@ const holdersLimit = 10000
 // GrantedBy is free-text attribution, conventionally "cli:<operator>" or
 // "host:<app>:<endpoint>".
 type Grant struct {
-	Issuer    string
-	Subject   string
+	UserID    account.UserID
 	Module    string
 	Role      string
 	GrantedBy string
@@ -40,8 +45,7 @@ type Grant struct {
 // Holding is one row of the role table as returned by [Store.Holders],
 // used for audit and the authzctl holders command.
 type Holding struct {
-	Issuer    string
-	Subject   string
+	UserID    account.UserID
 	Module    string
 	Role      string
 	GrantedAt time.Time
@@ -52,23 +56,24 @@ type Holding struct {
 // for PostgreSQL and SQLite ship with the module; both satisfy the same
 // behavioral test suite.
 type Store interface {
-	// Roles returns every role granted to (issuer, subject) whose module
-	// is either "" (global) or equal to the requested module. The result
-	// is deduplicated and sorted. An authenticated user with no grants
-	// yields an empty slice, not an error.
-	Roles(ctx context.Context, issuer, subject, module string) ([]string, error)
+	// Roles returns every role granted to id whose module is either ""
+	// (global) or equal to the requested module. The result is deduplicated
+	// and sorted. An authenticated user with no grants yields an empty slice,
+	// not an error; an invalid id is an error, never "no roles", because it
+	// means the caller lost track of who is asking.
+	Roles(ctx context.Context, id account.UserID, module string) ([]string, error)
 
 	// Grant inserts a role assignment. Idempotent: re-granting an existing
-	// (issuer, subject, module, role) tuple is a no-op and preserves the
+	// (user id, module, role) tuple is a no-op and preserves the
 	// original granted_at.
 	Grant(ctx context.Context, g Grant) error
 
-	// Revoke hard-deletes a specific (issuer, subject, module, role) tuple.
+	// Revoke hard-deletes a specific (user id, module, role) tuple.
 	// Revoking a tuple that does not exist is a no-op, not an error.
-	Revoke(ctx context.Context, issuer, subject, module, role string) error
+	Revoke(ctx context.Context, id account.UserID, module, role string) error
 
 	// Holders lists every grant of role across all modules, ordered by
-	// (issuer, subject, module). At most holdersLimit rows are returned;
+	// (user id, module). At most holdersLimit rows are returned;
 	// capped reports whether more rows existed than were returned.
 	Holders(ctx context.Context, role string) (holdings []Holding, capped bool, err error)
 }
@@ -79,32 +84,32 @@ type Store interface {
 // can confirm the query text is never attacker-influenced — every value
 // reaches the database as a bound parameter, never interpolated.
 const (
-	pgRolesSQL = `SELECT DISTINCT role FROM authz_user_roles
-		WHERE issuer = $1 AND subject = $2 AND module IN ('', $3)
+	pgRolesSQL = `SELECT DISTINCT role FROM authz_grants
+		WHERE user_id = $1 AND module IN ('', $2)
 		ORDER BY role`
-	pgGrantSQL = `INSERT INTO authz_user_roles (issuer, subject, module, role, granted_by)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (issuer, subject, module, role) DO NOTHING`
-	pgRevokeSQL = `DELETE FROM authz_user_roles
-		WHERE issuer = $1 AND subject = $2 AND module = $3 AND role = $4`
-	pgHoldersSQL = `SELECT issuer, subject, module, role, granted_at, granted_by
-		FROM authz_user_roles
+	pgGrantSQL = `INSERT INTO authz_grants (user_id, module, role, granted_by)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (user_id, module, role) DO NOTHING`
+	pgRevokeSQL = `DELETE FROM authz_grants
+		WHERE user_id = $1 AND module = $2 AND role = $3`
+	pgHoldersSQL = `SELECT user_id, module, role, granted_at, granted_by
+		FROM authz_grants
 		WHERE role = $1
-		ORDER BY issuer, subject, module
+		ORDER BY user_id, module
 		LIMIT $2`
 
-	sqliteRolesSQL = `SELECT DISTINCT role FROM authz_user_roles
-		WHERE issuer = ? AND subject = ? AND module IN ('', ?)
+	sqliteRolesSQL = `SELECT DISTINCT role FROM authz_grants
+		WHERE user_id = ? AND module IN ('', ?)
 		ORDER BY role`
-	sqliteGrantSQL = `INSERT INTO authz_user_roles (issuer, subject, module, role, granted_by)
-		VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT (issuer, subject, module, role) DO NOTHING`
-	sqliteRevokeSQL = `DELETE FROM authz_user_roles
-		WHERE issuer = ? AND subject = ? AND module = ? AND role = ?`
-	sqliteHoldersSQL = `SELECT issuer, subject, module, role, granted_at, granted_by
-		FROM authz_user_roles
+	sqliteGrantSQL = `INSERT INTO authz_grants (user_id, module, role, granted_by)
+		VALUES (?, ?, ?, ?)
+		ON CONFLICT (user_id, module, role) DO NOTHING`
+	sqliteRevokeSQL = `DELETE FROM authz_grants
+		WHERE user_id = ? AND module = ? AND role = ?`
+	sqliteHoldersSQL = `SELECT user_id, module, role, granted_at, granted_by
+		FROM authz_grants
 		WHERE role = ?
-		ORDER BY issuer, subject, module
+		ORDER BY user_id, module
 		LIMIT ?`
 )
 
@@ -124,15 +129,18 @@ func NewPostgresStore(db *sql.DB) Store { return &dbStore{db: db} }
 // its lifecycle.
 func NewSQLiteStore(db *sql.DB) Store { return &dbStore{db: db, sqlite: true} }
 
-func (s *dbStore) Roles(ctx context.Context, issuer, subject, module string) ([]string, error) {
+func (s *dbStore) Roles(ctx context.Context, id account.UserID, module string) ([]string, error) {
+	if err := id.Validate(); err != nil {
+		return nil, fmt.Errorf("authz: roles: %w", err)
+	}
 	var (
 		rows *sql.Rows
 		err  error
 	)
 	if s.sqlite {
-		rows, err = s.db.QueryContext(ctx, sqliteRolesSQL, issuer, subject, module)
+		rows, err = s.db.QueryContext(ctx, sqliteRolesSQL, string(id), module)
 	} else {
-		rows, err = s.db.QueryContext(ctx, pgRolesSQL, issuer, subject, module)
+		rows, err = s.db.QueryContext(ctx, pgRolesSQL, string(id), module)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("authz: query roles: %w", err)
@@ -154,18 +162,13 @@ func (s *dbStore) Roles(ctx context.Context, issuer, subject, module string) ([]
 }
 
 func (s *dbStore) Grant(ctx context.Context, g Grant) error {
-	// Reject empty key fields: a grant with an empty issuer or subject is
-	// always a bug, and a stored empty-subject row could later match an
-	// empty-subject lookup and hand privileges to "nobody". (Module may be
-	// empty — that's a deliberate global grant.) Values are not trimmed or
-	// normalized: issuer and subject are opaque identifiers compared
-	// byte-for-byte against what the IdP issues, so mutating them here
-	// would risk a grant that never matches a lookup.
-	if g.Issuer == "" {
-		return fmt.Errorf("authz: grant: empty issuer")
-	}
-	if g.Subject == "" {
-		return fmt.Errorf("authz: grant: empty subject")
+	// An invalid id is always a bug, and a row stored under an empty one
+	// could match an empty lookup and hand privileges to "nobody". (Module
+	// may be empty: that is a deliberate global grant.) Ids are refused
+	// rather than trimmed, because they are opaque and compared
+	// byte-for-byte.
+	if err := g.UserID.Validate(); err != nil {
+		return fmt.Errorf("authz: grant: %w", err)
 	}
 	if g.Role == "" {
 		return fmt.Errorf("authz: grant: empty role")
@@ -175,9 +178,9 @@ func (s *dbStore) Grant(ctx context.Context, g Grant) error {
 	}
 	var err error
 	if s.sqlite {
-		_, err = s.db.ExecContext(ctx, sqliteGrantSQL, g.Issuer, g.Subject, g.Module, g.Role, g.GrantedBy)
+		_, err = s.db.ExecContext(ctx, sqliteGrantSQL, string(g.UserID), g.Module, g.Role, g.GrantedBy)
 	} else {
-		_, err = s.db.ExecContext(ctx, pgGrantSQL, g.Issuer, g.Subject, g.Module, g.Role, g.GrantedBy)
+		_, err = s.db.ExecContext(ctx, pgGrantSQL, string(g.UserID), g.Module, g.Role, g.GrantedBy)
 	}
 	if err != nil {
 		return fmt.Errorf("authz: grant: %w", err)
@@ -185,12 +188,15 @@ func (s *dbStore) Grant(ctx context.Context, g Grant) error {
 	return nil
 }
 
-func (s *dbStore) Revoke(ctx context.Context, issuer, subject, module, role string) error {
+func (s *dbStore) Revoke(ctx context.Context, id account.UserID, module, role string) error {
+	if err := id.Validate(); err != nil {
+		return fmt.Errorf("authz: revoke: %w", err)
+	}
 	var err error
 	if s.sqlite {
-		_, err = s.db.ExecContext(ctx, sqliteRevokeSQL, issuer, subject, module, role)
+		_, err = s.db.ExecContext(ctx, sqliteRevokeSQL, string(id), module, role)
 	} else {
-		_, err = s.db.ExecContext(ctx, pgRevokeSQL, issuer, subject, module, role)
+		_, err = s.db.ExecContext(ctx, pgRevokeSQL, string(id), module, role)
 	}
 	if err != nil {
 		return fmt.Errorf("authz: revoke: %w", err)
@@ -217,7 +223,7 @@ func (s *dbStore) Holders(ctx context.Context, role string) ([]Holding, bool, er
 	for rows.Next() {
 		var h Holding
 		var ts timeScanner
-		if err := rows.Scan(&h.Issuer, &h.Subject, &h.Module, &h.Role, &ts, &h.GrantedBy); err != nil {
+		if err := rows.Scan(&h.UserID, &h.Module, &h.Role, &ts, &h.GrantedBy); err != nil {
 			return nil, false, fmt.Errorf("authz: scan holder: %w", err)
 		}
 		h.GrantedAt = ts.t

@@ -10,7 +10,7 @@
 > projects. The API is unstable and may change without notice.
 
 A small authorization layer for Go web applications. authz provides a
-role store keyed on `(issuer, subject, module, role)` plus a resolver
+role store keyed on `(user id, module, role)` plus a resolver
 that maps an authenticated identity into a list of granted roles. It is
 deliberately decoupled from authentication: it never reads roles from
 JWT claims, federated or otherwise.
@@ -24,15 +24,19 @@ JWT claims, federated or otherwise.
 +----------+      +---------------+      +------------------+
                           |                       |
                           v                       v
-                 identity (iss, sub,        roles, looked up
+                 identity (user id,         roles, looked up
                   email, name)              in local store
 ```
 
 - **Identity** is whatever the host's auth-N layer produces. The host
   validates the request and constructs an `authz.Identity`
-  `(issuer, subject, email, name)` — from OIDC, mTLS, API keys, any
+  `(user id, email, name)` — from OIDC, mTLS, API keys, any
   scheme. authz never sees the request; it has no HTTP dependency.
-- **Roles** are looked up in authz's own `authz_user_roles` table. They
+- **The user id** is the host's own: the primary key of its users table,
+  as text. A login's issuer and subject stay in that table. They change
+  when a login provider moves, and grants keyed on them would stop
+  matching the people who hold them.
+- **Roles** are looked up in authz's own `authz_grants` table. They
   are never read from claims. Even for IdPs you control. Federated
   IdPs (Google, GitHub, ...) are treated identically to your own.
 - **Grants** happen out-of-band via `authzctl` or an admin UI in the
@@ -48,16 +52,14 @@ that works trivially.
 One table, two backends (PostgreSQL and SQLite). The shape is the same:
 
 ```sql
-CREATE TABLE authz_user_roles (
-    issuer      TEXT NOT NULL,
-    subject     TEXT NOT NULL,
+CREATE TABLE authz_grants (
+    user_id     TEXT NOT NULL,
     module      TEXT NOT NULL DEFAULT '',  -- '' = global, otherwise module name
     role        TEXT NOT NULL,
     granted_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     granted_by  TEXT NOT NULL,
-    PRIMARY KEY (issuer, subject, module, role)
+    PRIMARY KEY (user_id, module, role)
 );
-CREATE INDEX authz_user_roles_lookup_idx ON authz_user_roles (issuer, subject);
 ```
 
 Migrations ship in `migrations/{postgres,sqlite}/` and run via the
@@ -88,7 +90,7 @@ resolver := &authz.Resolver{
 
 // The host turns the request into an identity (anonymous requests are
 // handled before this point), then asks authz for that identity's roles.
-id := authz.Identity{Issuer: iss, Subject: sub, DisplayName: name, Email: email}
+id := authz.Identity{UserID: userID, DisplayName: name, Email: email}
 principal, err := resolver.Resolve(ctx, id)
 ```
 
@@ -105,11 +107,37 @@ is the typical check.
 
 ```
 authzctl --driver postgres --dsn $DATABASE_URL grant \
-    https://auth.example.com sub-uuid admin --module faq --by matthew
+    42 admin --module faq --by matthew
 ```
+
+`42` is the user's id in the host application. They need an account there
+first, which usually means signing in once.
 
 The CLI is also the canonical way to grant the first global admin
 before any UI exists.
+
+## Deleting a user
+
+`authzpgx.Deleter` revokes everything a user holds as one step of a
+[`deletion.Run`](https://pkg.go.dev/github.com/infodancer/web/account/deletion),
+in the same transaction as the rest of the account.
+
+## Upgrading from v0.1
+
+v0.1 keyed grants on issuer and subject, in `authz_user_roles`. **After the
+upgrade those grants confer nothing until the host adopts them.** Right after
+`migrate.Postgres`, pass every user's logins:
+
+```go
+moved, unmatched, err := migrate.AdoptPostgres(ctx, db, []account.LegacyIdentity{
+    {Issuer: iss, Subject: sub, UserID: userID},
+    // ... one per user, plus one per issuer the user was known by before
+})
+```
+
+It is safe to call on every start. Adopted rows leave the old table, so going
+back to v0.1 afterwards means granting those roles again. Rows that match nobody
+stay behind and are counted in `unmatched`.
 
 ## See also
 

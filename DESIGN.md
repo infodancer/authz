@@ -1,6 +1,7 @@
 # authz — design
 
-Status: v0.1 design. Implementation pending.
+Status: v0.2. Grants are keyed on the host's user id; v0.1 keyed them on
+issuer and subject (see §11).
 
 ## 1. Goals
 
@@ -23,7 +24,7 @@ Status: v0.1 design. Implementation pending.
 
 - **Per-resource permissions.** "Alice is admin of subsite 42" is not
   in authz. That belongs in the consuming module's own schema with a
-  real foreign key. authz handles `(issuer, subject, module, role)`
+  real foreign key. authz handles `(user id, module, role)`
   and nothing finer.
 - **Role hierarchies / inheritance.** A user either has a role or they
   don't. If "admin implies editor" is wanted, the consuming code
@@ -34,7 +35,7 @@ Status: v0.1 design. Implementation pending.
   live exclusively in authz's database.
 - **Distributed role replication.** Each host application has its own
   authz table. "Admin in osg" and "admin in sf" are independent
-  grants for the same OIDC subject.
+  grants for the same person.
 
 ## 3. The trust model
 
@@ -45,7 +46,7 @@ Status: v0.1 design. Implementation pending.
 +----------+      +---------------+      +------------------+
                           |                       |
                           v                       v
-                 identity (iss, sub,        roles, looked up
+                 identity (user id,         roles, looked up
                   email, name)              in local store
 ```
 
@@ -53,9 +54,10 @@ The clean separation:
 
 - **The IdP authenticates.** It tells us this request belongs to OIDC
   subject `sub-abc123` at issuer `https://auth.example.com`. The host
-  validates the token. authz believes that.
+  validates the token and finds the matching row in its users table.
+  authz believes the id of that row.
 - **The local store authorizes.** authz reads
-  `authz_user_roles WHERE (issuer, subject) = ($1, $2)` and returns
+  `authz_grants WHERE user_id = $1` and returns
   the granted roles. The host decides what to do with them.
 
 Claims never carry roles, even from trusted issuers. Even from your
@@ -75,17 +77,19 @@ own Keycloak. Reasons:
 ## 4. Schema
 
 ```sql
-CREATE TABLE authz_user_roles (
-    issuer      TEXT NOT NULL,
-    subject     TEXT NOT NULL,
+CREATE TABLE authz_grants (
+    user_id     TEXT NOT NULL CHECK (user_id <> ''),
     module      TEXT NOT NULL DEFAULT '',
     role        TEXT NOT NULL,
     granted_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
     granted_by  TEXT NOT NULL,
-    PRIMARY KEY (issuer, subject, module, role)
+    PRIMARY KEY (user_id, module, role)
 );
-CREATE INDEX authz_user_roles_lookup_idx ON authz_user_roles (issuer, subject);
 ```
+
+**user_id** is `account.UserID`: the host's own id for the user, as text. It
+is opaque here and has no foreign key, because authz does not know the host's
+users table.
 
 **module** is the URL-safe name of the consuming module ("faq", "blog",
 "sf") or the empty string for a global grant. The empty-string-not-NULL
@@ -96,8 +100,8 @@ gotcha and makes the API symmetric: callers always pass a string.
 - `cli:<operator>` — granted via authzctl
 - `host:<application>:<endpoint>` — granted via the host's admin UI
 
-**Idempotency.** The PK makes grants idempotent: `ON CONFLICT (issuer,
-subject, module, role) DO NOTHING`. Re-granting the same tuple is a
+**Idempotency.** The PK makes grants idempotent: `ON CONFLICT
+(user_id, module, role) DO NOTHING`. Re-granting the same tuple is a
 no-op; `granted_at` is preserved from the first grant so the audit
 trail records when the role was actually conferred, not the last time
 someone re-ran authzctl.
@@ -110,7 +114,8 @@ Both backends pass the same Store-contract test suite.
 
 ```go
 type Grant struct {
-    Issuer, Subject, Module, Role string
+    UserID account.UserID
+    Module, Role string
     GrantedBy string
 }
 
@@ -119,23 +124,24 @@ type Grant struct {
 // resolved-identity type and carries display data the store doesn't
 // hold, so Holders returns Holding, not Principal.)
 type Holding struct {
-    Issuer, Subject, Module, Role string
+    UserID account.UserID
+    Module, Role string
     GrantedAt time.Time
     GrantedBy string
 }
 
 type Store interface {
-    // Roles returns every role granted to (issuer, subject) where
+    // Roles returns every role granted to id where
     // module IN ('', requested). Result is deduplicated and sorted.
-    Roles(ctx context.Context, issuer, subject, module string) ([]string, error)
+    Roles(ctx context.Context, id account.UserID, module string) ([]string, error)
 
     // Grant inserts a role assignment. Idempotent on the PK
     // (ON CONFLICT DO NOTHING), preserving the original granted_at.
     Grant(ctx context.Context, g Grant) error
 
-    // Revoke removes a specific (issuer, subject, module, role) tuple.
+    // Revoke removes a specific (user id, module, role) tuple.
     // Hard delete. No-op if the tuple doesn't exist.
-    Revoke(ctx context.Context, issuer, subject, module, role string) error
+    Revoke(ctx context.Context, id account.UserID, module, role string) error
 
     // Holders lists every grant of role across all modules. Returns up
     // to 10k rows; capped reports whether more existed than were
@@ -168,7 +174,7 @@ temp file, PostgreSQL on testcontainers).
 
 ```go
 type Identity struct {
-    Issuer, Subject string
+    UserID account.UserID
     DisplayName, Email string
     EmailVerified bool
 }
@@ -199,7 +205,7 @@ though every query is parameterized — see §5.)
 
 The request → `Identity` step lives in the host (or a per-module
 adapter such as faq's `faqauthz`): a few lines mapping a validated
-session to `(issuer, subject, email, name)`.
+session to `(user id, email, name)`.
 
 `EmailVerified` is an identity-assurance fact, not a role. It reports
 whether the auth-N layer confirmed control of the email address — either
@@ -233,15 +239,15 @@ If a future need arises for IdP-driven provisioning at scale, the
 right pattern is **SCIM** (RFC 7644), not JIT-from-claims. SCIM is a
 push protocol from the IdP into the application's user/role store and
 respects the auth-Z/auth-N split. A future `infodancer/authzscim` is
-imaginable as a peer module that writes to the same `authz_user_roles`
+imaginable as a peer module that writes to the same `authz_grants`
 table. Not in v0.1 scope.
 
 ## 8. The CLI (authzctl)
 
 ```
-authzctl --driver postgres --dsn $DATABASE_URL grant ISSUER SUBJECT ROLE [--module M] [--by OPERATOR]
-authzctl --driver postgres --dsn $DATABASE_URL revoke ISSUER SUBJECT ROLE [--module M]
-authzctl --driver postgres --dsn $DATABASE_URL roles ISSUER SUBJECT [--module M]
+authzctl --driver postgres --dsn $DATABASE_URL grant USER_ID ROLE [--module M] [--by OPERATOR]
+authzctl --driver postgres --dsn $DATABASE_URL revoke USER_ID ROLE [--module M]
+authzctl --driver postgres --dsn $DATABASE_URL roles USER_ID [--module M]
 authzctl --driver postgres --dsn $DATABASE_URL holders ROLE
 authzctl --driver postgres --dsn $DATABASE_URL migrate
 ```
@@ -267,7 +273,8 @@ shadow each other when sharing a database.
 The helpers live in a separate `authz/migrate` package, not the root, so
 that goose is pulled in only by consumers that opt into authz-managed
 migrations. The root package — `Store`, `Resolver`, and the identity
-types — depends on nothing beyond the standard library, leaving the
+types — depends on nothing beyond the standard library and the
+`infodancer/web/account` id type (itself standard library only), leaving the
 database driver as the host's only added dependency for pure-`Store` use.
 
 ```go
@@ -310,8 +317,7 @@ The adapter projects `*authz.Principal` to `*faquser.User`:
 
 ```go
 return &faquser.User{
-    Subject: p.Subject,
-    Issuer:  p.Issuer,
+    UserID: p.UserID,
     DisplayName: p.DisplayName,
     Email: p.Email,
     Admin: slices.Contains(p.Roles, "admin"),
@@ -329,7 +335,7 @@ The following were settled during the 2026-05-19 design conversation
 that produced v0.1:
 
 - **Re-grant preserves the original `granted_at`.** `ON CONFLICT
-  (issuer, subject, module, role) DO NOTHING`. Re-running authzctl
+  (user_id, module, role) DO NOTHING`. Re-running authzctl
   grant against an existing tuple is a no-op. See §4.
 - **Revoke is a hard delete.** No `revoked_at` column in v0.1.
   Revocation audit, if needed later, gets a separate
@@ -342,6 +348,22 @@ that produced v0.1:
 - **The identity interface is `IdentitySource`, not `CookieValidator`.**
   The contract is identity-from-request; cookies are the typical
   implementation but not the contract. See §6.
+
+Settled for v0.2:
+
+- **Grants are keyed on the host's user id, not issuer and subject.** An
+  issuer is a URL, and login providers move. When one does, the host updates
+  its users table and every grant keyed on the old issuer stops matching,
+  without an error: its admins are locked out. The host's id survives the
+  move, and it is the id every other component already uses, so a user can be
+  deleted everywhere with one value. The cost is that a person must have an
+  account before they can be granted a role.
+- **An invalid user id is an error from `Roles`, not an empty result.** It
+  means the caller does not know who is asking.
+- **v0.1 rows are moved, not rewritten in place.** Only the host can say which
+  user a login belongs to, so the migration adds a table and
+  `migrate.AdoptPostgres` moves rows when the host supplies the mapping. Until
+  then the old grants confer nothing, which fails closed.
 
 ## 12. Roadmap
 
