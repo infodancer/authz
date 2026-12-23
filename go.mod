@@ -1,8 +1,9 @@
 module github.com/infodancer/authz
 
-go 1.26.4
+go 1.26.6
 
 require (
+	github.com/infodancer/web/account v0.1.0
 	github.com/jackc/pgx/v5 v5.11.0
 	github.com/pressly/goose/v3 v3.28.0
 	github.com/testcontainers/testcontainers-go v0.44.0

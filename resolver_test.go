@@ -3,10 +3,12 @@ package authz
 import (
 	"context"
 	"testing"
+
+	"github.com/infodancer/web/account"
 )
 
 func aliceID() Identity {
-	return Identity{Issuer: "iss", Subject: "alice", DisplayName: "Alice", Email: "a@example.com", EmailVerified: true}
+	return Identity{UserID: "alice", DisplayName: "Alice", Email: "a@example.com", EmailVerified: true}
 }
 
 func TestResolveNoRoles(t *testing.T) {
@@ -18,7 +20,7 @@ func TestResolveNoRoles(t *testing.T) {
 	if p == nil {
 		t.Fatal("principal = nil, want an authenticated principal with no roles")
 	}
-	if p.Subject != "alice" || p.DisplayName != "Alice" || p.Email != "a@example.com" {
+	if p.UserID != "alice" || p.DisplayName != "Alice" || p.Email != "a@example.com" {
 		t.Errorf("identity fields not threaded: %+v", p)
 	}
 	if !p.EmailVerified {
@@ -34,7 +36,7 @@ func TestResolveNoRoles(t *testing.T) {
 
 func TestResolveWithRoles(t *testing.T) {
 	st := newSQLiteTestStore(t)
-	mustGrant(t, st, Grant{Issuer: "iss", Subject: "alice", Module: "faq", Role: "admin", GrantedBy: "cli:test"})
+	mustGrant(t, st, Grant{UserID: "alice", Module: "faq", Role: "admin", GrantedBy: "cli:test"})
 
 	r := &Resolver{Store: st, Module: "faq"}
 	p, err := r.Resolve(context.Background(), aliceID())
@@ -48,8 +50,8 @@ func TestResolveWithRoles(t *testing.T) {
 
 func TestResolveModuleScoping(t *testing.T) {
 	st := newSQLiteTestStore(t)
-	mustGrant(t, st, Grant{Issuer: "iss", Subject: "alice", Module: "", Role: "super", GrantedBy: "cli:test"})
-	mustGrant(t, st, Grant{Issuer: "iss", Subject: "alice", Module: "sf", Role: "sfonly", GrantedBy: "cli:test"})
+	mustGrant(t, st, Grant{UserID: "alice", Module: "", Role: "super", GrantedBy: "cli:test"})
+	mustGrant(t, st, Grant{UserID: "alice", Module: "sf", Role: "sfonly", GrantedBy: "cli:test"})
 
 	r := &Resolver{Store: st, Module: "faq"}
 	p, err := r.Resolve(context.Background(), aliceID())
@@ -74,11 +76,11 @@ func TestResolveStoreError(t *testing.T) {
 // errStore is a Store whose reads always fail, to exercise error propagation.
 type errStore struct{}
 
-func (errStore) Roles(context.Context, string, string, string) ([]string, error) {
+func (errStore) Roles(context.Context, account.UserID, string) ([]string, error) {
 	return nil, context.DeadlineExceeded
 }
 func (errStore) Grant(context.Context, Grant) error                           { return nil }
-func (errStore) Revoke(context.Context, string, string, string, string) error { return nil }
+func (errStore) Revoke(context.Context, account.UserID, string, string) error { return nil }
 func (errStore) Holders(context.Context, string) ([]Holding, bool, error) {
 	return nil, false, nil
 }

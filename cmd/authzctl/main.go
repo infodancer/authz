@@ -8,11 +8,15 @@
 //
 // Commands:
 //
-//	grant   ISSUER SUBJECT ROLE [--module M] [--by WHO]
-//	revoke  ISSUER SUBJECT ROLE [--module M]
-//	roles   ISSUER SUBJECT [--module M]
+//	grant   USER_ID ROLE [--module M] [--by WHO]
+//	revoke  USER_ID ROLE [--module M]
+//	roles   USER_ID [--module M]
 //	holders ROLE
 //	migrate
+//
+// USER_ID is the host application's id for the user, the primary key of its
+// users table. The user must therefore have an account there first, which
+// usually means signing in once.
 package main
 
 import (
@@ -27,6 +31,7 @@ import (
 
 	"github.com/infodancer/authz"
 	"github.com/infodancer/authz/migrate"
+	"github.com/infodancer/web/account"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "modernc.org/sqlite"
 )
@@ -79,20 +84,20 @@ func run(driver, dsn, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if len(pos) != 3 {
-			return fmt.Errorf("grant: want ISSUER SUBJECT ROLE, got %d args", len(pos))
+		if len(pos) != 2 {
+			return fmt.Errorf("grant: want USER_ID ROLE, got %d args", len(pos))
 		}
-		if err := rejectPadded("issuer", pos[0], "subject", pos[1], "role", pos[2], "module", *module); err != nil {
+		if err := rejectPadded("user id", pos[0], "role", pos[1], "module", *module); err != nil {
 			return err
 		}
 		g := authz.Grant{
-			Issuer: pos[0], Subject: pos[1], Module: *module,
-			Role: pos[2], GrantedBy: *by,
+			UserID: account.UserID(pos[0]), Module: *module,
+			Role: pos[1], GrantedBy: *by,
 		}
 		if err := storeFor(driver, db).Grant(ctx, g); err != nil {
 			return err
 		}
-		fmt.Printf("granted %s to %s/%s in module %q\n", g.Role, g.Issuer, g.Subject, g.Module)
+		fmt.Printf("granted %s to user %s in module %q\n", g.Role, g.UserID, g.Module)
 		return nil
 
 	case "revoke":
@@ -102,16 +107,16 @@ func run(driver, dsn, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if len(pos) != 3 {
-			return fmt.Errorf("revoke: want ISSUER SUBJECT ROLE, got %d args", len(pos))
+		if len(pos) != 2 {
+			return fmt.Errorf("revoke: want USER_ID ROLE, got %d args", len(pos))
 		}
-		if err := rejectPadded("issuer", pos[0], "subject", pos[1], "role", pos[2], "module", *module); err != nil {
+		if err := rejectPadded("user id", pos[0], "role", pos[1], "module", *module); err != nil {
 			return err
 		}
-		if err := storeFor(driver, db).Revoke(ctx, pos[0], pos[1], *module, pos[2]); err != nil {
+		if err := storeFor(driver, db).Revoke(ctx, account.UserID(pos[0]), *module, pos[1]); err != nil {
 			return err
 		}
-		fmt.Printf("revoked %s from %s/%s in module %q\n", pos[2], pos[0], pos[1], *module)
+		fmt.Printf("revoked %s from user %s in module %q\n", pos[1], pos[0], *module)
 		return nil
 
 	case "roles":
@@ -121,13 +126,13 @@ func run(driver, dsn, cmd string, args []string) error {
 		if err != nil {
 			return err
 		}
-		if len(pos) != 2 {
-			return fmt.Errorf("roles: want ISSUER SUBJECT, got %d args", len(pos))
+		if len(pos) != 1 {
+			return fmt.Errorf("roles: want USER_ID, got %d args", len(pos))
 		}
-		if err := rejectPadded("issuer", pos[0], "subject", pos[1], "module", *module); err != nil {
+		if err := rejectPadded("user id", pos[0], "module", *module); err != nil {
 			return err
 		}
-		roles, err := storeFor(driver, db).Roles(ctx, pos[0], pos[1], *module)
+		roles, err := storeFor(driver, db).Roles(ctx, account.UserID(pos[0]), *module)
 		if err != nil {
 			return err
 		}
@@ -153,14 +158,14 @@ func run(driver, dsn, cmd string, args []string) error {
 			return err
 		}
 		w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-		_, _ = fmt.Fprintln(w, "ISSUER\tSUBJECT\tMODULE\tGRANTED_AT\tGRANTED_BY")
+		_, _ = fmt.Fprintln(w, "USER_ID\tMODULE\tGRANTED_AT\tGRANTED_BY")
 		for _, h := range holdings {
 			module := h.Module
 			if module == "" {
 				module = "(global)"
 			}
-			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
-				h.Issuer, h.Subject, module, h.GrantedAt.Format("2006-01-02T15:04:05Z07:00"), h.GrantedBy)
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n",
+				h.UserID, module, h.GrantedAt.Format("2006-01-02T15:04:05Z07:00"), h.GrantedBy)
 		}
 		_ = w.Flush()
 		if capped {
@@ -175,8 +180,8 @@ func run(driver, dsn, cmd string, args []string) error {
 
 // parseArgs parses fs while allowing flags and positional arguments to be
 // interspersed. The stdlib flag package stops at the first non-flag token;
-// this loop resumes parsing after each positional so "grant ISS SUB ROLE
-// --module faq" works as well as "grant --module faq ISS SUB ROLE".
+// this loop resumes parsing after each positional so "grant USER ROLE
+// --module faq" works as well as "grant --module faq USER ROLE".
 func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 	var pos []string
 	for {
@@ -193,9 +198,9 @@ func parseArgs(fs *flag.FlagSet, args []string) ([]string, error) {
 }
 
 // rejectPadded errors if any value has leading or trailing whitespace.
-// authzctl is the one place issuer/subject/role/module are entered by a
+// authzctl is the one place user id/role/module are entered by a
 // human (often pasted), and a stray space or newline would store a key
-// that never byte-matches the value an IdP issues at lookup time — a
+// that never byte-matches the host's id at lookup time: a
 // grant that silently does nothing. Args come in name, value pairs.
 func rejectPadded(pairs ...string) error {
 	for i := 0; i+1 < len(pairs); i += 2 {
@@ -250,11 +255,13 @@ Usage:
   authzctl --driver <postgres|sqlite> --dsn <conn> <command> [args]
 
 Commands:
-  grant   ISSUER SUBJECT ROLE [--module M] [--by WHO]   grant a role
-  revoke  ISSUER SUBJECT ROLE [--module M]              revoke a role
-  roles   ISSUER SUBJECT [--module M]                   list a subject's roles
-  holders ROLE                                          list grants of a role
-  migrate                                               apply schema migrations
+  grant   USER_ID ROLE [--module M] [--by WHO]   grant a role
+  revoke  USER_ID ROLE [--module M]              revoke a role
+  roles   USER_ID [--module M]                   list a user's roles
+  holders ROLE                                   list grants of a role
+  migrate                                        apply schema migrations
+
+USER_ID is the host application's own id for the user.
 
 Global flags:
   --driver  database driver (default postgres)

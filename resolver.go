@@ -4,13 +4,15 @@ import (
 	"context"
 	"fmt"
 	"slices"
+
+	"github.com/infodancer/web/account"
 )
 
 // Identity is an authenticated subject, as resolved by the host from
 // whatever auth-N mechanism it runs (an OIDC cookie/JWT, mutual TLS, an
-// API key, ...). It carries identity only — never roles. (issuer,
-// subject) is the stable key into the role store; DisplayName and Email
-// are presentation data the host may surface.
+// API key, ...) and then matched to a row in its own users table. It
+// carries identity only, never roles. UserID is the key into the role
+// store; DisplayName and Email are presentation data the host may surface.
 //
 // authz does not extract Identity from a request — it has no knowledge of
 // HTTP. The host validates the request and constructs the Identity, then
@@ -22,8 +24,7 @@ import (
 // authz never sets or stores it — the host supplies it and authz carries
 // it through so callers can gate on it alongside roles.
 type Identity struct {
-	Issuer        string
-	Subject       string
+	UserID        account.UserID
 	DisplayName   string
 	Email         string
 	EmailVerified bool
@@ -32,8 +33,7 @@ type Identity struct {
 // Principal is an authenticated identity together with the roles granted
 // to it, scoped to the resolver's module.
 type Principal struct {
-	Issuer        string
-	Subject       string
+	UserID        account.UserID
 	DisplayName   string
 	Email         string
 	EmailVerified bool
@@ -63,13 +63,12 @@ type Resolver struct {
 // a [Principal]. An authenticated identity with no grants yields a
 // Principal with an empty Roles slice, not an error.
 func (r *Resolver) Resolve(ctx context.Context, id Identity) (*Principal, error) {
-	roles, err := r.Store.Roles(ctx, id.Issuer, id.Subject, r.Module)
+	roles, err := r.Store.Roles(ctx, id.UserID, r.Module)
 	if err != nil {
 		return nil, fmt.Errorf("authz: resolve roles: %w", err)
 	}
 	return &Principal{
-		Issuer:        id.Issuer,
-		Subject:       id.Subject,
+		UserID:        id.UserID,
 		DisplayName:   id.DisplayName,
 		Email:         id.Email,
 		EmailVerified: id.EmailVerified,
